@@ -33,12 +33,14 @@ Base URL override: env SOLIBRI_SU_BASE (defaults to the plugin's standard addres
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
@@ -80,6 +82,29 @@ _MUT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=T
 _ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 
 
+def _tool(*, annotations: ToolAnnotations):
+    """Register a plain sync tool but run it OFF the event loop.
+
+    FastMCP awaits an async tool on the event loop and calls a sync tool DIRECTLY on it
+    (func_metadata.py: `return fn(**args)`). Every tool here is a blocking HTTP call - one
+    that can run for minutes (check, ITO, launch). Called inline they freeze the whole
+    server: no cancellation can be read, no other request is served, no progress at all.
+
+    Wrapping the sync function in a coroutine that hops to a worker thread keeps the tool
+    signatures/docs/annotations exactly as written while restoring the event loop's
+    ability to cancel and to stay responsive.
+    """
+
+    def register(fn):
+        @functools.wraps(fn)
+        async def runner(*args, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+        return mcp.tool(annotations=annotations)(runner)
+
+    return register
+
+
 def _confirm(flag: bool, action: str) -> None:
     """Guard for state-loss / disk-write / app-control actions. Mirrors the CLI's --yes."""
     if not flag:
@@ -92,7 +117,7 @@ def _confirm(flag: bool, action: str) -> None:
 # ===========================================================================
 # Health / orientation (read-only)
 # ===========================================================================
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_status() -> dict:
     """Is the plugin reachable, and what is loaded? Returns reachable flag, Solibri product
     version, whether a project is open, and a summary of submodels + ruleset ids. The first
@@ -113,28 +138,28 @@ def solibri_status() -> dict:
     }
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_model() -> dict:
     """Open project descriptor: name, busy flag, submodels [{name,uuid}], ruleset ids.
     Returns {"open": false} when no project is loaded."""
     return _client.model()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_project_info() -> dict:
     """Project file metadata: file path, fileStatus (NO_FILE/UNSAVED/SAVED/MODIFIED),
     lastSaveTime, industry, product/version. Use before save to know if there are changes."""
     return _client.project_info()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_recents() -> dict:
     """Solibri's recent-files lists, including provider=BIM360 entries (the ACC handshake).
     Handy for finding a project path to open without the user pasting it."""
     return _client.recents()
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_add_recent_directory(path: str, key: str = "model") -> dict:
     """Pin a folder into Solibri's recent-directories so it shows up as a quick-access
     location in the Open Model browser (and other file choosers for `key`). key defaults to
@@ -143,7 +168,7 @@ def solibri_add_recent_directory(path: str, key: str = "model") -> dict:
     return _client.add_recent_directory(path, key)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_disciplines() -> dict:
     """Valid discipline (BuildingIndustryDomain) values accepted by solibri_set_discipline,
     e.g. ARCHITECTURE, STRUCTURAL_ELEMENTS, VENTILATION, ELECTRICAL."""
@@ -153,7 +178,7 @@ def solibri_disciplines() -> dict:
 # ===========================================================================
 # Checking results (read-only)
 # ===========================================================================
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_results(severity: Optional[str] = None, rule: Optional[str] = None,
                     full: bool = False) -> dict:
     """Checking results from the last run. One tool, four modes:
@@ -173,7 +198,7 @@ def solibri_results(severity: Optional[str] = None, rule: Optional[str] = None,
     return _client.results()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_rules() -> dict:
     """Flat list of every Rule across all rulesets: name, ruleset, helpUrl, and parameters
     [{id,type,value}]. This is how you discover rule names for solibri_results(rule=...),
@@ -181,21 +206,21 @@ def solibri_rules() -> dict:
     return _client.rules()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_rulesets(with_rules: bool = False) -> Any:
     """List rulesets in the open project. with_rules=true includes the full rule tree via
     Ruleset.toJson() (can be hundreds of KB - only request it when you need the tree)."""
     return _client.rulesets(with_json=with_rules)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_rule_parameters(rule_name: str) -> dict:
     """Inspect one rule's parameter list (id, type, value, options, pset/prop). Read this
     before solibri_set_rule_parameters so you patch the right parameter ids."""
     return _client.rule_parameters(rule_name)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_rule_components(rule_name: str, status: str = "checked", limit: int = 5000) -> dict:
     """Component GUIDs touched by a rule. status = passed | failed | checked. Feeds a
     snapshot or a slide deck of exactly the elements a rule flagged."""
@@ -205,7 +230,7 @@ def solibri_rule_components(rule_name: str, status: str = "checked", limit: int 
 # ===========================================================================
 # Component / model queries (read-only)
 # ===========================================================================
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_find_components(pset: str, prop: str, value: str = "", op: str = "equals",
                            limit: int = 200) -> dict:
     """Find components by a property value. op = equals | prefix | contains | exists.
@@ -214,26 +239,26 @@ def solibri_find_components(pset: str, prop: str, value: str = "", op: str = "eq
     return _client.components(pset, prop, value=value, op=op, limit=limit)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_component_count(guids: list[str]) -> dict:
     """For each IFC GUID, how many components the federated model holds (a duplicate /
     double-modelled probe). Returns per-guid countInModel, type, name."""
     return _client.component(guids)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_classifications() -> dict:
     """List classifications in the open project (e.g. NS3451, ARK_Space, MMI)."""
     return _client.classifications()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_classification(name: str) -> dict:
     """Detail of one classification: its classes, columns, and table rows."""
     return _client.classification(name)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_model_metadata(submodel_uuid: str) -> dict:
     """Read a submodel's metadata map (find the uuid via solibri_model().subModels)."""
     return _client.model_metadata(submodel_uuid)
@@ -242,27 +267,27 @@ def solibri_model_metadata(submodel_uuid: str) -> dict:
 # ===========================================================================
 # Presentations / BCF (read-only reads; create/export are additive)
 # ===========================================================================
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_presentations() -> dict:
     """List presentations in the open project: uniqueId, name, slideCount each."""
     return _client.presentations()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_presentation_slides(presentation_id: str) -> dict:
     """Slides in a presentation with full metadata: title, status, stage, priority, type,
     dueDate, components, viewpoint/comment counts."""
     return _client.presentation_slides(presentation_id)
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_create_presentation(name: str, prefix: Optional[str] = None) -> dict:
     """Create a new (empty) Presentation in the open project. Additive and reversible
     (close without save to discard). Returns the new presentation's uniqueId."""
     return _client.create_presentation(name, prefix=prefix)
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_add_slide(presentation_id: str, title: str, description: Optional[str] = None,
                       status: Optional[str] = None, stage: Optional[str] = None,
                       priority: Optional[str] = None, slide_type: Optional[str] = None,
@@ -285,7 +310,7 @@ def solibri_add_slide(presentation_id: str, title: str, description: Optional[st
     return _client.add_slide(presentation_id, slide)
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_export_bcfxml(file: str, version: str = "V2_1", scope: str = "ALL") -> dict:
     """Export presentations to a BCF XML zip on disk. version = V1_0|V2_0|V2_1|V3_0,
     scope = ALL|SELECTED|MARKED. Writes one file; safe (does not touch the project)."""
@@ -295,20 +320,20 @@ def solibri_export_bcfxml(file: str, version: str = "V2_1", scope: str = "ALL") 
 # ===========================================================================
 # 3D view: selection, camera, snapshot (reversible UI - not gated)
 # ===========================================================================
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_select(guids: list[str]) -> dict:
     """Set the 3D selection basket to these IFC GUIDs. Reversible UI op. Returns how many
     GUIDs resolved to components. Pair with solibri_snapshot to see what you selected."""
     return _client.select(guids)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_camera() -> dict:
     """Current 3D camera state: location, direction, up, projection, fov/scale."""
     return _client.threed_camera()
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_set_camera(location: list[float], direction: list[float], up: list[float],
                        projection: str = "perspective", fov: Optional[float] = None,
                        scale: Optional[float] = None) -> dict:
@@ -318,13 +343,13 @@ def solibri_set_camera(location: list[float], direction: list[float], up: list[f
                                      field_of_view=fov, view_to_world_scale=scale)
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_fit(target: str = "selection") -> dict:
     """Fit the camera to the current selection or the whole model. target = selection | model."""
     return _client.threed_fit(target)
 
 
-@mcp.tool(annotations=_ADD)
+@_tool(annotations=_ADD)
 def solibri_snapshot(guids: Optional[list[str]] = None, width: Optional[int] = None,
                      height: Optional[int] = None, save_to: Optional[str] = None) -> Image:
     """Capture the 3D viewport and return it as an INLINE IMAGE you can actually look at.
@@ -336,37 +361,44 @@ def solibri_snapshot(guids: Optional[list[str]] = None, width: Optional[int] = N
     if guids:
         _client.select(guids)
         _client.threed_fit("selection")
-    out = save_to or tempfile.mkstemp(prefix="solibri_snap_", suffix=".png")[1]
-    res = _client.threed_snapshot(out, width=width, height=height)
-    if not res.get("saved"):
-        raise RuntimeError(f"snapshot failed: {res.get('error', res)}")
-    data = Path(out).read_bytes()
-    if not save_to:
-        try:
-            Path(out).unlink()
-        except OSError:
-            pass
+    is_temp = save_to is None
+    if save_to:
+        out = save_to
+    else:
+        fd, out = tempfile.mkstemp(prefix="solibri_snap_", suffix=".png")
+        os.close(fd)  # Windows: an open handle would block the unlink() below
+    try:
+        res = _client.threed_snapshot(out, width=width, height=height)
+        if not res.get("saved"):
+            raise RuntimeError(f"snapshot failed: {res.get('error', res)}")
+        data = Path(out).read_bytes()
+    finally:
+        if is_temp:
+            try:
+                Path(out).unlink()
+            except OSError:
+                pass  # best effort - never mask a snapshot error with a cleanup one
     return Image(data=data, format="png")
 
 
 # ===========================================================================
 # Mutating QA / decisions (reversible-in-session - not gated, but destructive-hinted)
 # ===========================================================================
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_set_result_decision(unique_key: str, decision: str) -> dict:
     """Set the QA decision on a checking Result. decision = ACCEPTED | REJECTED | UNDEFINED.
     Closes the loop on triage. Reversible (set it again), but it mutates session QA state."""
     return _client.set_result_decision(unique_key, decision)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_set_discipline(submodel_uuid: str, value: str) -> dict:
     """Tag a submodel's discipline (value from solibri_disciplines()). Drives discipline-aware
     checking. Reversible by re-setting; mutates session model state."""
     return _client.set_discipline(submodel_uuid, value)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_create_classification_bulk(name: str, assignments: dict) -> dict:
     """Create a classification and bulk-assign GUIDs to classes. assignments =
     {className: [guid, ...], ...}. Additive to the project (reversible by closing unsaved);
@@ -374,7 +406,7 @@ def solibri_create_classification_bulk(name: str, assignments: dict) -> dict:
     return _client.create_classification_bulk(name, assignments)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_install_ruleset(ruleset_json: str) -> dict:
     """Install a ruleset into the open project from its JSON (Ruleset.toJson() shape). No temp
     files, no UI prompts. Adds to the project's ruleset list (reversible by closing unsaved)."""
@@ -384,7 +416,7 @@ def solibri_install_ruleset(ruleset_json: str) -> dict:
 # ===========================================================================
 # State-loss / disk / blocking / app-control - GATED by confirm
 # ===========================================================================
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_open(path: str, name: Optional[str] = None, confirm: bool = False) -> dict:
     """Open a file in-JVM. .smc/.smcx opens a full project (REPLACES whatever is open -
     state loss); .ifc ADDS a model to the already-open project. Gated: confirm=true."""
@@ -392,14 +424,14 @@ def solibri_open(path: str, name: Optional[str] = None, confirm: bool = False) -
     return _client.open_file(path, name=name)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_close(confirm: bool = False) -> dict:
     """Close the open project (discards unsaved session state). Gated: confirm=true."""
     _confirm(confirm, "close the open project")
     return _client.close_project()
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_check(confirm: bool = False) -> dict:
     """Run checking on the open project. Mutates the live session and can take minutes.
     Gated: confirm=true. Returns the fresh result set."""
@@ -407,7 +439,7 @@ def solibri_check(confirm: bool = False) -> dict:
     return _client.check()
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_set_rule_parameters(rule_name: str, values: dict, confirm: bool = False) -> dict:
     """Patch a rule's parameters in-session. values = {parameter_id: value}. Read current ids
     with solibri_rule_parameters first. Mutates ruleset state. Gated: confirm=true."""
@@ -415,19 +447,19 @@ def solibri_set_rule_parameters(rule_name: str, values: dict, confirm: bool = Fa
     return _client.set_rule_parameters(rule_name, values)
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_ito_list() -> dict:
     """List ItoDefinitions in the open project (id, name, description)."""
     return _client.ito()
 
 
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_ito_results() -> dict:
     """Current ITO results: columns, rows (typed cells), totals."""
     return _client.ito_results()
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_ito_calculate(ito_id: Optional[str] = None, confirm: bool = False) -> dict:
     """Calculate all ITOs (ito_id omitted) or one by UUID. BLOCKS the session until done,
     can take minutes on large models. Gated: confirm=true."""
@@ -435,7 +467,7 @@ def solibri_ito_calculate(ito_id: Optional[str] = None, confirm: bool = False) -
     return _client.ito_calculate(ito_id)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_project_save(confirm: bool = False) -> dict:
     """Save the open project back to its current file (writes disk). 409 if it has no file -
     use solibri_project_save_as. Gated: confirm=true."""
@@ -443,7 +475,7 @@ def solibri_project_save(confirm: bool = False) -> dict:
     return _client.project_save()
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_project_save_as(path: str, confirm: bool = False) -> dict:
     """Save the open project to a new .smc/.smcx (writes disk; the project's file becomes
     `path`). The snapshot primitive. Gated: confirm=true."""
@@ -451,7 +483,7 @@ def solibri_project_save_as(path: str, confirm: bool = False) -> dict:
     return _client.project_save_as(path)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_project_set_industry(value: str) -> dict:
     """Set Project.Industry (UNDEFINED|ARCHITECTURE|ENGINEERING|CONSULTING|CONSTRUCTION|
     OTHER_AEC). Persists on next save."""
@@ -461,14 +493,14 @@ def solibri_project_set_industry(value: str) -> dict:
 # ===========================================================================
 # Lifecycle - start / stop the Solibri process itself (GATED)
 # ===========================================================================
-@mcp.tool(annotations=_RO)
+@_tool(annotations=_RO)
 def solibri_up() -> dict:
     """Which Solibri servers are up (plugin 10999 + built-in 10876) and what's open, without
     starting anything. The process-level health check."""
     return launcher.status(base=SU_BASE)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_launch(open: Optional[str] = None, api: bool = False, confirm: bool = False) -> dict:
     """Start a Solibri instance (a window appears - there is no supported headless mode) and
     wait for the plugin. open = a .smc/.smcx/.ifc to load on startup; api=true also brings up
@@ -477,7 +509,7 @@ def solibri_launch(open: Optional[str] = None, api: bool = False, confirm: bool 
     return launcher.launch(api=api, open_file=open, wait=True, base=SU_BASE)
 
 
-@mcp.tool(annotations=_MUT)
+@_tool(annotations=_MUT)
 def solibri_shutdown(force: bool = False, confirm: bool = False) -> dict:
     """Stop the running Solibri instance (loses unsaved state). force=true is immediate.
     Gated: confirm=true."""
@@ -488,13 +520,20 @@ def solibri_shutdown(force: bool = False, confirm: bool = False) -> dict:
 # ===========================================================================
 # IFC-native takeoff via IfcOpenShell - no Solibri needed (read-only on a file)
 # ===========================================================================
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def solibri_ifc_takeoff(path: str, top: int = 20) -> dict:
     """Information takeoff straight from an IFC file via IfcOpenShell - no Solibri required.
     Returns total element count, counts by IFC class (top N) and by storey, and summed
     length-type quantities by class (handles Norwegian custom psets like RIV.Lengde).
     Use this for quick quantity sanity on a file before/without loading a project."""
-    return compute_takeoff(path, top_classes=top)
+    try:
+        return compute_takeoff(path, top_classes=top)
+    except ImportError as e:
+        raise RuntimeError(
+            f"this tool needs ifcopenshell, which is not installed ({e}). "
+            "Install it with `pip install ifcopenshell` - every other solibri_* tool "
+            "works without it."
+        ) from e
 
 
 # ===========================================================================

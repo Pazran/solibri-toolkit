@@ -17,9 +17,9 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from typing import Optional
 
-import ifcopenshell
-import ifcopenshell.util.element
-import ifcopenshell.util.unit
+# ifcopenshell is imported lazily inside compute_takeoff() - it is an OPTIONAL dependency
+# (needed by one tool only). A top-level import here would make `import solibri_loop.ito`
+# - and therefore the whole CLI and MCP server - fail when it is not installed.
 
 # Length keys. Pset_*BaseQuantities use "Length"; Norwegian models often use "Lengde" on
 # a custom pset (e.g. G55_RIV puts Lengde on a pset called "RIV"); other vendors:
@@ -31,6 +31,8 @@ def _element_length_raw(elem) -> Optional[float]:
     """First length-typed property found on this element (in model units, NOT scaled).
     Scans both quantity sets and property sets - custom psets like 'RIV.Lengde' aren't
     qtos but carry the real length in BIM-Q (Norwegian) deliverables."""
+    import ifcopenshell.util.element
+
     psets = ifcopenshell.util.element.get_psets(elem) or {}
     for _name, values in psets.items():
         for k in _LENGTH_KEYS:
@@ -54,6 +56,10 @@ def compute_takeoff(ifc_path: str, *, top_classes: int = 20) -> dict:
           "totals": {"length_m": N},
         }
     """
+    import ifcopenshell
+    import ifcopenshell.util.element
+    import ifcopenshell.util.unit
+
     model = ifcopenshell.open(ifc_path)
     # Project length unit -> meters. Custom psets (e.g. RIV.Lengde) follow this convention
     # by Norwegian-BIM practice; without scaling, "9,126,510 m of pipe" appears in a model

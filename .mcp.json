@@ -3,10 +3,13 @@
     "solibri": {
       "command": "python",
       "args": ["-m", "solibri_loop.mcp_server"],
+      "cwd": "D:/Scripts/solibri-toolkit",
       "env": {
-        "PYTHONPATH": "C:/workspace/toolkit/solibri",
+        "PYTHONPATH": "D:/Scripts/solibri-toolkit",
         "PYTHONUTF8": "1"
-      }
+      },
+      "timeout": 1800,
+      "description": "Drive a live Solibri session through the Skiplum superuser plugin (port 10999): results, rules/rulesets, components, classifications, presentations/BCF, 3D camera + inline snapshots, ITO, project open/save, launch/shutdown. Override the endpoint with SOLIBRI_SU_BASE."
     }
   }
 }

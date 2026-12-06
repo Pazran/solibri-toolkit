@@ -1,0 +1,16 @@
+# Runtime deps for the Solibri MCP server / CLI.
+#
+#   pip install -r requirements.txt
+#   # optional: IFC takeoff without Solibri (solibri_ifc_takeoff, cli.py ito)
+#   pip install ifcopenshell
+#
+# Everything else in solibri_loop/ is stdlib only.
+
+# MCP server. Floor is set by the API actually used in solibri_loop/mcp_server.py:
+#   mcp.types.ToolAnnotations            (>= 1.10)
+#   mcp.server.fastmcp Image(data=...), FastMCP, mcp.tool(annotations=...)
+#   mcp.server.fastmcp  prompt/resource decorators
+mcp>=1.10,<2
+
+# Optional - only for solibri_ifc_takeoff / `cli.py ito`. Not installed by the line above.
+# ifcopenshell>=0.7
