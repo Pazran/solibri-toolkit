@@ -46,6 +46,7 @@ from mcp.types import ToolAnnotations
 
 from . import launch as launcher
 from .ito import compute_takeoff
+from .jobs import Job, JobBusy, JobNotFound, JobRunner
 from .launch import LaunchError
 from .superuser import DEFAULT_BASE, SuperuserClient, SuperuserError
 
@@ -55,6 +56,20 @@ from .superuser import DEFAULT_BASE, SuperuserClient, SuperuserError
 # ---------------------------------------------------------------------------
 SU_BASE = os.environ.get("SOLIBRI_SU_BASE", DEFAULT_BASE)
 _client = SuperuserClient(SU_BASE)
+
+# Long-running work (checking, ITO) is handed to a background thread so a run longer than
+# the client's tool timeout is not silently lost. Status/result reads are pure Python and
+# never touch Solibri, so they stay responsive while the plugin is busy.
+_jobs = JobRunner()
+_job_group = "solibri"  # one heavy job at a time - the app is single-tenant
+
+# Socket-level ceiling for a background run. Nothing interrupts it, so this is the only
+# thing that stops a wedged call from pinning a thread forever.
+JOB_TIMEOUT = float(os.environ.get("SOLIBRI_JOB_TIMEOUT", 4 * 60 * 60))
+
+# How long the blocking convenience tools (solibri_check / solibri_ito_calculate) wait
+# before handing control back with a job id. Kept below common client tool timeouts.
+DEFAULT_WAIT = float(os.environ.get("SOLIBRI_JOB_WAIT", 120))
 
 INSTRUCTIONS = f"""\
 Drive a running Solibri Office session through the Skiplum superuser plugin ({SU_BASE}).
@@ -72,6 +87,15 @@ use solibri_launch(open=..., confirm=true) to start it, then retry.
 
 Typical coordination loop: solibri_results(severity="CRITICAL") -> pick a cluster ->
 solibri_snapshot(guids=[...]) to see it -> solibri_set_result_decision / build a slide deck.
+
+Long operations (checking, ITO) may outlive a single tool call. solibri_check and
+solibri_ito_calculate wait a bounded DEFAULT_WAIT for you and then hand back a jobId with
+state="running"; solibri_check_start / solibri_ito_calculate_start skip the wait entirely.
+Either way the work continues inside Solibri, so poll solibri_job_status(jobId) and read the
+payload with solibri_job_result(jobId) once state="done". Job status reads never touch
+Solibri, so they stay responsive while it is busy - do not re-run a check just because a
+tool call returned early. Only one heavy job runs at a time: a second start attaches to (or
+is refused by) the one already running.
 """
 
 mcp = FastMCP("solibri", instructions=INSTRUCTIONS)
@@ -112,6 +136,53 @@ def _confirm(flag: bool, action: str) -> None:
             f"Refusing to {action} without confirm=true. This mutates or overwrites live "
             f"session/disk state and is not freely reversible - pass confirm=true to proceed."
         )
+
+
+# ---------------------------------------------------------------------------
+# Background jobs for the operations that outlive a tool call (check, ITO).
+# ---------------------------------------------------------------------------
+def _require_plugin(action: str) -> None:
+    """Fail fast with an actionable message instead of starting a job that cannot work."""
+    if not _client.ping():
+        raise RuntimeError(
+            f"cannot {action}: the Skiplum plugin is not answering on {SU_BASE}. Solibri is "
+            f"probably not running - call solibri_status() to confirm, then "
+            f"solibri_launch(confirm=true)."
+        )
+
+
+def _get_job(job_id: str) -> Job:
+    job = _jobs.find(job_id)
+    if job is None:
+        known = ", ".join(f"{j.id} ({j.kind}, {j.state})" for j in _jobs.list()[:5])
+        raise RuntimeError(f"unknown job {job_id!r} - known jobs: {known or 'none'}. "
+                           f"Call solibri_jobs() to list them.")
+    return job
+
+
+def _job_view(job: Job, *, include_result: bool = False) -> dict:
+    """Summary, plus the payload only when there is one and it was asked for."""
+    view = job.summary()
+    if include_result and job.state == "done":
+        view["result"] = job.result
+    return view
+
+
+def _await(job: Job, wait_seconds: float, *, include_result: bool = True) -> dict:
+    """Wait up to wait_seconds, then describe the job either way (never hangs)."""
+    job.wait(max(0.0, float(wait_seconds)))
+    return _job_view(job, include_result=include_result)
+
+
+def _start_or_attach(kind: str, fn, args: dict) -> tuple[Job, bool]:
+    """Start a job, or attach to the SAME kind already running (makes retries harmless)."""
+    try:
+        return _jobs.start(kind, fn, args=args, group=_job_group), True
+    except JobBusy as busy:
+        existing = _jobs.find(busy.job_id) if busy.job_id else None
+        if existing is not None and existing.kind == kind and existing.state == "running":
+            return existing, False
+        raise
 
 
 # ===========================================================================
@@ -432,11 +503,36 @@ def solibri_close(confirm: bool = False) -> dict:
 
 
 @_tool(annotations=_MUT)
-def solibri_check(confirm: bool = False) -> dict:
-    """Run checking on the open project. Mutates the live session and can take minutes.
-    Gated: confirm=true. Returns the fresh result set."""
+def solibri_check(confirm: bool = False, wait_seconds: float = DEFAULT_WAIT) -> dict:
+    """Run checking and WAIT for it, but only up to wait_seconds (default 120s).
+
+    Checking takes minutes on a real model. If it finishes in time you get the fresh result
+    set; if not, the response carries a jobId and state="running" - then poll
+    solibri_job_status(jobId) and fetch the payload with solibri_job_result(jobId). The job
+    keeps running in Solibri regardless, so nothing is lost by a client timeout.
+    Calling this again while a check is already running attaches to that run rather than
+    starting a second one. Gated: confirm=true."""
     _confirm(confirm, "run checking (slow, mutates the session)")
-    return _client.check()
+    _require_plugin("run checking")
+    job, started = _start_or_attach("check", _client.check, {"timeout": JOB_TIMEOUT})
+    view = _await(job, wait_seconds)
+    if not started:
+        view["attachedToRunningJob"] = True
+    return view
+
+
+@_tool(annotations=_MUT)
+def solibri_check_start(confirm: bool = False) -> dict:
+    """Start checking in the BACKGROUND and return a job id immediately - no waiting.
+
+    Preferred over solibri_check when the run may exceed the client's tool timeout. Then:
+    solibri_job_status(jobId) to watch it, solibri_job_result(jobId) for the fresh result
+    body once state="done". Gated: confirm=true."""
+    _confirm(confirm, "run checking (slow, mutates the session)")
+    _require_plugin("run checking")
+    job = _jobs.start("check", _client.check, args={"timeout": JOB_TIMEOUT},
+                      group=_job_group)
+    return _job_view(job)
 
 
 @_tool(annotations=_MUT)
@@ -460,11 +556,66 @@ def solibri_ito_results() -> dict:
 
 
 @_tool(annotations=_MUT)
-def solibri_ito_calculate(ito_id: Optional[str] = None, confirm: bool = False) -> dict:
-    """Calculate all ITOs (ito_id omitted) or one by UUID. BLOCKS the session until done,
-    can take minutes on large models. Gated: confirm=true."""
+def solibri_ito_calculate(ito_id: Optional[str] = None, confirm: bool = False,
+                          wait_seconds: float = DEFAULT_WAIT) -> dict:
+    """Calculate all ITOs (ito_id omitted) or one by UUID - waiting at most wait_seconds.
+
+    Blocks Solibri's takeoff engine, minutes on a large model. Same contract as
+    solibri_check: finished in time -> result included; otherwise a jobId comes back and
+    you poll solibri_job_status. Gated: confirm=true."""
     _confirm(confirm, "calculate ITO (blocks the session)")
-    return _client.ito_calculate(ito_id)
+    _require_plugin("calculate ITO")
+    job, started = _start_or_attach("ito_calculate", _client.ito_calculate,
+                                    {"ito_id": ito_id, "timeout": JOB_TIMEOUT})
+    view = _await(job, wait_seconds)
+    if not started:
+        view["attachedToRunningJob"] = True
+    return view
+
+
+@_tool(annotations=_MUT)
+def solibri_ito_calculate_start(ito_id: Optional[str] = None, confirm: bool = False) -> dict:
+    """Start an ITO calculation in the BACKGROUND and return a job id immediately.
+    Preferred when the takeoff may exceed the client timeout. Gated: confirm=true."""
+    _confirm(confirm, "calculate ITO (blocks the session)")
+    _require_plugin("calculate ITO")
+    job = _jobs.start("ito_calculate", _client.ito_calculate,
+                      args={"ito_id": ito_id, "timeout": JOB_TIMEOUT}, group=_job_group)
+    return _job_view(job)
+
+
+# ===========================================================================
+# Job inspection - pure Python, never touches Solibri, safe to poll mid-run
+# ===========================================================================
+@_tool(annotations=_RO)
+def solibri_job_status(job_id: str) -> dict:
+    """State of a background job: running | done | failed, elapsedSeconds, and the error if
+    it failed. Payload-free, so it is cheap to poll while Solibri is busy."""
+    return _job_view(_get_job(job_id))
+
+
+@_tool(annotations=_RO)
+def solibri_job_result(job_id: str) -> dict:
+    """The full result body of a FINISHED job (deep payload - the fresh checking results, or
+    the ITO rows). While it is still running this says so instead of failing."""
+    return _job_view(_get_job(job_id), include_result=True)
+
+
+@_tool(annotations=_RO)
+def solibri_jobs() -> dict:
+    """All background jobs this server knows about, newest first (running ones first)."""
+    jobs = [_job_view(j) for j in _jobs.list()]
+    return {"count": len(jobs), "running": sum(1 for j in jobs if j["state"] == "running"),
+            "jobs": jobs}
+
+
+@_tool(annotations=_ADD)
+def solibri_job_forget(job_id: str) -> dict:
+    """Drop a FINISHED job and its payload from memory (useful after a huge result set).
+    Refuses while the job is still running."""
+    job = _get_job(job_id)
+    _jobs.forget(job.id)
+    return {"jobId": job.id, "forgotten": True}
 
 
 @_tool(annotations=_MUT)

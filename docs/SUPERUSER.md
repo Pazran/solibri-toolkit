@@ -143,6 +143,11 @@ geometry-aware work it alone does: clash, spatial access/clearance, geometric IT
 
 - Anything 🔴 mutates the live session. Prefer read-only; when you mutate selection/camera,
   restore it. `check`/`shutdown`/`project/*` are high-impact — confirm intent first.
-- `check` can take minutes on large federated models and blocks the session while busy.
+- `check` can take minutes on large federated models. The HTTP endpoint blocks the session
+  while busy (409 on anything else), so the MCP server runs it as a BACKGROUND JOB:
+  `solibri_check_start` returns a jobId at once, `solibri_job_status` polls (pure Python, no
+  Solibri call), `solibri_job_result` fetches the payload. `solibri_check` / `solibri_ito_calculate`
+  do the same but wait up to `wait_seconds` (default 120) first, returning the jobId if the run
+  outlives that. One heavy job at a time — a second start attaches to the running one.
 - The `.smc` Solibri reports in `/status` may be a working path; the real saved file for
   G55 is under ACCDocs `…/10027 - Grønland 55/2. Solibri/`.
